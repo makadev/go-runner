@@ -16,6 +16,7 @@ type Queue struct {
 	Log      *slog.Logger
 
 	// Inline, when true, claims and executes jobs immediately after enqueue.
+	// Enqueue returns an error for jobs whose RunAt is in the future.
 	Inline bool
 
 	// WorkerID is used when claiming jobs in Inline mode.
@@ -37,12 +38,18 @@ func (q *Queue) Enqueue(ctx context.Context, typ string, payload any, opt Enqueu
 	if typ == "" {
 		return Job{}, fmt.Errorf("runner: type is required")
 	}
+	if q.Inline && opt.RunAt != nil && opt.RunAt.After(time.Now()) {
+		// Inline mode runs the job right away, which would ignore RunAt.
+		return Job{}, fmt.Errorf("runner: inline mode cannot run a job scheduled for later (RunAt %s)", opt.RunAt.UTC().Format(time.RFC3339))
+	}
 	if opt.MaxAttempts <= 0 {
 		opt.MaxAttempts = DefaultMaxAttempts
 	}
 
 	var b []byte
 	switch v := payload.(type) {
+	case nil:
+		// No payload: store an empty object (as for empty bytes) rather than JSON null.
 	case json.RawMessage:
 		b = v
 	case []byte:

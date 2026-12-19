@@ -23,6 +23,8 @@ import (
 //     still running and locked by lockedBy. Otherwise they must not change the job
 //     and must return ErrLockLost (another claim took over in the meantime).
 //   - MarkRetry and MarkFailed must increment Attempts (attempts accounting lives in storage).
+//     MarkFailed should not raise Attempts above MaxAttempts: when a reclaim already
+//     counted the last attempt, the worker fails the job without running it again.
 //   - CreateJob must enforce idempotency key uniqueness when provided.
 //
 // Errors may be wrapped; runner compares them with errors.Is.

@@ -76,3 +76,18 @@ func TestRegistry_HandlerPanicBecomesPanicError(t *testing.T) {
 		t.Fatalf("expected PanicError to unwrap to the panic value")
 	}
 }
+
+func TestRegistry_ZeroValueIsUsable(t *testing.T) {
+	var r Registry
+	if err := r.Handle(context.Background(), Job{Type: "x"}); err == nil {
+		t.Fatalf("expected error for unknown type on empty registry")
+	}
+	called := false
+	r.Register("x", func(context.Context, Job) error { called = true; return nil })
+	if err := r.Handle(context.Background(), Job{Type: "x"}); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if !called {
+		t.Fatalf("expected handler to be called")
+	}
+}

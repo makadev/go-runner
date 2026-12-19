@@ -71,6 +71,8 @@ _, _ = q.Enqueue(ctx, "demo.echo", map[string]any{"msg": "hello"}, runner.Enqueu
 - **`EnqueueOptions.MaxAttempts`**: when `MaxAttempts <= 0`, runner defaults it to **8**.
 - **Inline mode**: when `Queue.Inline=true`, runner attempts the job **once** immediately after enqueue.
   If the handler returns an error, the job is marked **failed** right away (no retry/backoff loop in inline mode).
+  `Enqueue` returns an error (and creates no job) when `EnqueueOptions.RunAt` is in the future.
+- **Payload**: a `nil` or empty payload is stored as `{}`.
 - **`Worker.WorkerID`**: when empty, runner uses `"worker"`. The lock owner stored with a claim is
   `<WorkerID>/<random token>` and unique per claim, so a worker whose lock expired cannot overwrite
   the outcome of a job that was reclaimed in the meantime (even when several workers share an ID).
@@ -123,6 +125,8 @@ The `runner.Storage` interface is the portability boundary. Implementations **mu
   the job while it is `running` and `locked_by = lockedBy`; otherwise they must leave it unchanged and return
   `runner.ErrLockLost`.
 - **Attempts accounting**: `MarkRetry` and `MarkFailed` must increment attempts (attempts live in storage).
+  `MarkFailed` should not raise attempts above `max_attempts` (for example `MIN(attempts + 1, max_attempts)`,
+  `LEAST(...)` in Postgres): when a reclaim already counted the last attempt, the job is failed without running again.
 - **Errors**: returned errors may be wrapped; runner checks `ErrNotClaimed`/`ErrLockLost` with `errors.Is`.
 - **Idempotency**: when `EnqueueOptions.IdempotencyKey` is provided, `CreateJob` must enforce uniqueness.
 - **Semantics**: this is **at-least-once** delivery; handlers must be idempotent.
@@ -193,7 +197,7 @@ func (s SQLiteStore) MarkRetry(ctx context.Context, id int64, lockedBy string, l
 	return nil
 }
 func (s SQLiteStore) MarkFailed(ctx context.Context, id int64, lockedBy string, lastError string) error {
-	// UPDATE status='failed', attempts=attempts+1, finished_at=..., clear lock
+	// UPDATE status='failed', attempts=MIN(attempts+1, max_attempts), finished_at=..., clear lock
 	return nil
 }
 ```

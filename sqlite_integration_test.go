@@ -163,7 +163,7 @@ func (s *sqliteStore) MarkRetry(ctx context.Context, id int64, lockedBy string, 
 }
 
 func (s *sqliteStore) MarkFailed(ctx context.Context, id int64, lockedBy string, lastError string) error {
-	return s.finish(ctx, `UPDATE jobs SET status='failed', attempts=attempts+1, last_error=?, locked_at=NULL, locked_by='', finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=? AND status='running' AND locked_by=?`, lastError, id, lockedBy)
+	return s.finish(ctx, `UPDATE jobs SET status='failed', attempts=MIN(attempts+1, max_attempts), last_error=?, locked_at=NULL, locked_by='', finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id=? AND status='running' AND locked_by=?`, lastError, id, lockedBy)
 }
 
 // finish runs a lock-checked status update and reports ErrLockLost when no row matched.
@@ -461,6 +461,9 @@ func TestSQLite_WorkerFailsJobThatKeepsAbandoningItsLock(t *testing.T) {
 	}
 	if got.Status != StatusFailed {
 		t.Fatalf("expected failed, got %s (attempts=%d)", got.Status, got.Attempts)
+	}
+	if got.Attempts != 2 {
+		t.Fatalf("expected attempts capped at MaxAttempts=2, got %d", got.Attempts)
 	}
 }
 

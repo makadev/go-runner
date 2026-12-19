@@ -9,6 +9,7 @@ import (
 type Handler func(ctx context.Context, job Job) error
 
 // Registry dispatches DB-backed jobs by type.
+// The zero value is ready to use; NewRegistry is kept for convenience.
 type Registry struct {
 	mu       sync.RWMutex
 	handlers map[string]Handler
@@ -29,6 +30,9 @@ func (r *Registry) Register(typ string, h Handler) {
 	}
 	if _, exists := r.handlers[typ]; exists {
 		panic(fmt.Sprintf("runner: duplicate handler for %q", typ))
+	}
+	if r.handlers == nil {
+		r.handlers = map[string]Handler{}
 	}
 	r.handlers[typ] = h
 }

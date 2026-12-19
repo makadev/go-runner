@@ -360,3 +360,59 @@ func TestQueue_InlineLockLostOnSuccessIsNotAnError(t *testing.T) {
 		t.Fatalf("expected nil error on lost lock, got %v", err)
 	}
 }
+
+func TestQueue_EnqueueNilPayloadIsEmptyObject(t *testing.T) {
+	st := &recordingStore{createJob: Job{ID: 1, Type: "t"}}
+	q := &Queue{Store: st}
+
+	if _, err := q.Enqueue(context.Background(), "t", nil, EnqueueOptions{}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if string(st.createPayload) != "{}" {
+		t.Fatalf("expected payload {}, got %q", string(st.createPayload))
+	}
+}
+
+func TestQueue_InlineRejectsFutureRunAt(t *testing.T) {
+	st := &recordingStore{createJob: Job{ID: 1, Type: "t"}, claimJob: Job{ID: 1, Type: "t"}}
+	reg := NewRegistry()
+	called := false
+	reg.Register("t", func(context.Context, Job) error { called = true; return nil })
+	q := &Queue{Store: st, Registry: reg, Inline: true}
+
+	later := time.Now().Add(time.Hour)
+	if _, err := q.Enqueue(context.Background(), "t", nil, EnqueueOptions{RunAt: &later}); err == nil {
+		t.Fatalf("expected error for inline job with RunAt in the future")
+	}
+	if called {
+		t.Fatalf("handler must not run")
+	}
+	st.mu.Lock()
+	created := st.createTyp != ""
+	st.mu.Unlock()
+	if created {
+		t.Fatalf("job must not be created")
+	}
+
+	// RunAt in the past is due now and still runs inline.
+	earlier := time.Now().Add(-time.Minute)
+	if _, err := q.Enqueue(context.Background(), "t", nil, EnqueueOptions{RunAt: &earlier}); err != nil {
+		t.Fatalf("enqueue with past RunAt: %v", err)
+	}
+	if !called {
+		t.Fatalf("expected handler to run for a due job")
+	}
+}
+
+func TestQueue_NonInlineAcceptsFutureRunAt(t *testing.T) {
+	st := &recordingStore{createJob: Job{ID: 1, Type: "t"}}
+	q := &Queue{Store: st}
+
+	later := time.Now().Add(time.Hour)
+	if _, err := q.Enqueue(context.Background(), "t", nil, EnqueueOptions{RunAt: &later}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+}
