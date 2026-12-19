@@ -66,6 +66,24 @@ _, _ = q.Enqueue(ctx, "demo.echo", map[string]any{"msg": "hello"}, runner.Enqueu
 <-done // wait for the worker before exiting, or the in-flight job is cut off
 ```
 
+### Job lifecycle
+
+A job is `pending` until a worker claims it, `running` while its handler runs, and ends as `succeeded`
+or `failed`. `attempts` counts the attempts that did not succeed; a job runs at most `MaxAttempts` times.
+
+| Job state | Event | New state | `attempts` |
+|---|---|---|---|
+| (new) | `Queue.Enqueue` | `pending` (runnable once `RunAt` is reached) | 0 |
+| `pending` | a worker claims it | `running` | unchanged |
+| `running` | handler returns `nil` | `succeeded` | unchanged |
+| `running` | handler returns an error or panics, attempts left | `pending`, runs again after `Worker.Backoff` | +1 |
+| `running` | handler returns an error or panics, no attempts left | `failed` | +1 |
+| `running` | lock older than `LockTTL` (worker crashed), another worker reclaims it | `running` | +1 |
+| `running` (reclaimed) | no attempts left after the reclaim | `failed`, handler is not run | unchanged (capped at `MaxAttempts`) |
+
+In inline mode a handler error marks the job `failed` right away. A handler interrupted by the hard
+shutdown is retried without backoff (see "Shutdown" below).
+
 ### Options and defaults
 
 - **`EnqueueOptions.MaxAttempts`**: when `MaxAttempts <= 0`, runner defaults it to **8**.
@@ -73,6 +91,10 @@ _, _ = q.Enqueue(ctx, "demo.echo", map[string]any{"msg": "hello"}, runner.Enqueu
   If the handler returns an error, the job is marked **failed** right away (no retry/backoff loop in inline mode).
   `Enqueue` returns an error (and creates no job) when `EnqueueOptions.RunAt` is in the future.
 - **Payload**: a `nil` or empty payload is stored as `{}`.
+- **Concurrency**: a `Worker` runs one job at a time. On every `ProcessInterval` tick (and once on start) it
+  lists up to `BatchSize` runnable jobs and processes them one after the other, so a single worker handles at
+  most `BatchSize` jobs per interval. To process jobs in parallel, run several `Worker`s, in one process or
+  in many; `ClaimJob` ensures that each job is claimed by only one of them.
 - **`Worker.WorkerID`**: when empty, runner uses `"worker"`. The lock owner stored with a claim is
   `<WorkerID>/<random token>` and unique per claim, so a worker whose lock expired cannot overwrite
   the outcome of a job that was reclaimed in the meantime (even when several workers share an ID).
@@ -161,9 +183,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_idempotency_uidx
   WHERE idempotency_key IS NOT NULL;
 ```
 
-### SQLite `Storage` implementation (example)
+### SQLite `Storage` implementation (sketch)
 
-This is a minimal `database/sql` + `modernc.org/sqlite` implementation of `runner.Storage`, based on the integration test store in `sqlite_integration_test.go`.
+This outlines a `database/sql` + `modernc.org/sqlite` implementation of `runner.Storage`. The method bodies
+only describe the SQL in comments and do not compile as they are. For a complete, tested implementation to
+copy from, see the `sqliteStore` type in [`sqlite_integration_test.go`](sqlite_integration_test.go).
 
 ```go
 type SQLiteStore struct{ DB *sql.DB }
