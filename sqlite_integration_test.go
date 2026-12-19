@@ -82,16 +82,27 @@ RETURNING id, type, status, payload_json, idempotency_key, attempts, max_attempt
 	return scanSQLiteJob(row)
 }
 
-func (s *sqliteStore) ListRunnableIDs(ctx context.Context, limit int64) ([]int64, error) {
+func (s *sqliteStore) ListRunnableIDs(ctx context.Context, limit int64, reclaimRunningBefore time.Time) ([]int64, error) {
+	reclaimBeforeStr := reclaimRunningBefore.UTC().Format(time.RFC3339Nano)
+	// Same set of jobs that ClaimJob accepts: due pending jobs and running jobs whose
+	// lock expired (their worker crashed or was killed).
 	const q = `
 SELECT id
 FROM jobs
-WHERE status = 'pending'
-  AND (run_at IS NULL OR run_at = '' OR run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+WHERE (
+    status = 'pending'
+    AND (run_at IS NULL OR run_at = '' OR run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )
+  OR (
+    status = 'running'
+    AND locked_at IS NOT NULL
+    AND locked_at != ''
+    AND locked_at <= ?
+  )
 ORDER BY id ASC
 LIMIT ?;
 `
-	rows, err := s.db.QueryContext(ctx, q, limit)
+	rows, err := s.db.QueryContext(ctx, q, reclaimBeforeStr, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +331,7 @@ func TestSQLite_RunAtFiltering(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 
-	ids, err := st.ListRunnableIDs(ctx, 10)
+	ids, err := st.ListRunnableIDs(ctx, 10, time.Now().Add(-time.Minute))
 	if err != nil {
 		t.Fatalf("list runnable: %v", err)
 	}
@@ -485,5 +496,78 @@ func TestSQLite_WorkerEndToEndRetryThenSucceed(t *testing.T) {
 	}
 	if got.Status != StatusSucceeded || got.Attempts != 1 {
 		t.Fatalf("expected succeeded after 1 failed attempt, got %s attempts=%d", got.Status, got.Attempts)
+	}
+}
+
+func TestSQLite_ListRunnableIncludesExpiredLocks(t *testing.T) {
+	st, cleanup := newSQLiteStore(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	fresh, err := st.CreateJob(ctx, "demo", json.RawMessage(`{}`), EnqueueOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	stuck, err := st.CreateJob(ctx, "demo", json.RawMessage(`{}`), EnqueueOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	pending, err := st.CreateJob(ctx, "demo", json.RawMessage(`{}`), EnqueueOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, id := range []int64{fresh.ID, stuck.ID} {
+		if _, err := st.ClaimJob(ctx, id, "w1/a", time.Now().Add(-time.Minute)); err != nil {
+			t.Fatalf("claim %d: %v", id, err)
+		}
+	}
+	st.expireLock(t, stuck.ID)
+
+	ids, err := st.ListRunnableIDs(ctx, 10, time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatalf("list runnable: %v", err)
+	}
+	want := []int64{stuck.ID, pending.ID}
+	if fmt.Sprint(ids) != fmt.Sprint(want) {
+		t.Fatalf("expected runnable ids %v (expired lock + pending, not the fresh lock), got %v", want, ids)
+	}
+}
+
+func TestSQLite_WorkerReclaimsStuckJobFromBatch(t *testing.T) {
+	st, cleanup := newSQLiteStore(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	j, err := st.CreateJob(ctx, "demo", json.RawMessage(`{}`), EnqueueOptions{MaxAttempts: 3})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// A worker claimed the job and crashed before recording an outcome.
+	if _, err := st.ClaimJob(ctx, j.ID, "crashed/0", time.Now().Add(-time.Minute)); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	st.expireLock(t, j.ID)
+
+	runs := 0
+	reg := NewRegistry()
+	reg.Register("demo", func(context.Context, Job) error { runs++; return nil })
+	w := &Worker{Store: st, Registry: reg}
+
+	// Go through the regular batch path (ListRunnableIDs + ClaimJob), not a direct claim.
+	if err := w.runBatchCoordinated(ctx, ctx, "w2", 10, time.Minute, DefaultBackoff); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if runs != 1 {
+		t.Fatalf("expected the stuck job to run once, ran %d times", runs)
+	}
+	got, err := st.getJob(ctx, j.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != StatusSucceeded {
+		t.Fatalf("expected succeeded, got %s", got.Status)
+	}
+	if got.Attempts != 1 {
+		t.Fatalf("expected the abandoned attempt to be counted, got attempts=%d", got.Attempts)
 	}
 }

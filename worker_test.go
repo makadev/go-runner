@@ -16,8 +16,9 @@ type memStore struct {
 
 	job Job
 
-	listIDs []int64
-	listErr error
+	listIDs           []int64
+	listErr           error
+	listReclaimBefore time.Time // reclaimRunningBefore passed to ListRunnableIDs
 
 	claimed  bool
 	claimErr error
@@ -46,9 +47,10 @@ func (m *memStore) CreateJob(ctx context.Context, typ string, payload json.RawMe
 	return m.job, nil
 }
 
-func (m *memStore) ListRunnableIDs(ctx context.Context, limit int64) ([]int64, error) {
+func (m *memStore) ListRunnableIDs(ctx context.Context, limit int64, reclaimRunningBefore time.Time) ([]int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.listReclaimBefore = reclaimRunningBefore
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
@@ -550,5 +552,22 @@ func TestWorker_LockOwnerIsUniquePerClaim(t *testing.T) {
 		if !strings.HasPrefix(o, "w1/") {
 			t.Fatalf("expected lock owner prefixed with worker id, got %q", o)
 		}
+	}
+}
+
+func TestWorker_ListRunnableIDsGetsReclaimCutoff(t *testing.T) {
+	ms := &memStore{}
+	w := &Worker{Store: ms, Registry: NewRegistry()}
+
+	before := time.Now().UTC()
+	if err := w.runBatchCoordinated(context.Background(), context.Background(), "w1", 10, time.Hour, DefaultBackoff); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	after := time.Now().UTC()
+
+	// Stuck running jobs must be listed once their lock is older than LockTTL.
+	got := ms.listReclaimBefore
+	if got.Before(before.Add(-time.Hour)) || got.After(after.Add(-time.Hour)) {
+		t.Fatalf("expected reclaim cutoff of now-LockTTL (%v..%v), got %v", before.Add(-time.Hour), after.Add(-time.Hour), got)
 	}
 }

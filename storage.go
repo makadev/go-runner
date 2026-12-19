@@ -9,6 +9,10 @@ import (
 // Storage is the minimum contract required by Queue and Worker.
 //
 // Contract highlights:
+//   - ListRunnableIDs must return the jobs ClaimJob can claim now: pending jobs that are
+//     due (RunAt unset or in the past) and running jobs whose lock is older than
+//     reclaimRunningBefore. Without the latter, a job whose worker crashed is never
+//     reclaimed and stays running forever.
 //   - ClaimJob must be atomic and return ErrNotClaimed when the job is not claimed.
 //   - ClaimJob must allow reclaiming stuck running jobs whose lock is older than
 //     reclaimRunningBefore. When it reclaims such a job it must increment Attempts:
@@ -25,7 +29,7 @@ import (
 type Storage interface {
 	CreateJob(ctx context.Context, typ string, payload json.RawMessage, opt EnqueueOptions) (Job, error)
 
-	ListRunnableIDs(ctx context.Context, limit int64) ([]int64, error)
+	ListRunnableIDs(ctx context.Context, limit int64, reclaimRunningBefore time.Time) ([]int64, error)
 	ClaimJob(ctx context.Context, id int64, lockedBy string, reclaimRunningBefore time.Time) (Job, error)
 
 	MarkSucceeded(ctx context.Context, id int64, lockedBy string) error

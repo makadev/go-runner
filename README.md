@@ -18,6 +18,7 @@ Examples below assume `import "github.com/makadev/go-runner"`.
 ### Quickstart
 
 ```go
+ctx := context.Background()
 store := mydb.NewStore(db) // implements runner.Storage
 
 reg := runner.NewRegistry()
@@ -42,16 +43,27 @@ w := &runner.Worker{
 }
 
 // Soft shutdown: stop claiming/starting new jobs.
-// Hard shutdown: cancel in-flight job work after a grace period.
-softCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+softCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 defer stop()
-hardCtx, cancelHard := context.WithTimeout(softCtx, 30*time.Second)
-defer cancelHard()
 
-// RunCoordinated processes a batch immediately on start (it does not wait for the first tick).
-go w.RunCoordinated(softCtx, hardCtx)
+// Hard shutdown: cancel in-flight job work 30s after the soft shutdown started.
+// Do not derive hardCtx from softCtx (it would be cancelled together with it) and do not
+// use context.WithTimeout (its timer starts now, not at shutdown).
+hardCtx, cancelHard := context.WithCancel(ctx)
+defer cancelHard()
+context.AfterFunc(softCtx, func() { time.AfterFunc(30*time.Second, cancelHard) })
+
+// RunCoordinated processes a batch immediately on start (it does not wait for the first tick)
+// and returns after the soft shutdown, once the in-flight job has finished.
+done := make(chan struct{})
+go func() {
+	defer close(done)
+	w.RunCoordinated(softCtx, hardCtx)
+}()
 
 _, _ = q.Enqueue(ctx, "demo.echo", map[string]any{"msg": "hello"}, runner.EnqueueOptions{})
+
+<-done // wait for the worker before exiting, or the in-flight job is cut off
 ```
 
 ### Options and defaults
@@ -100,6 +112,9 @@ go s.Run(softCtx)
 
 The `runner.Storage` interface is the portability boundary. Implementations **must** satisfy:
 
+- **Runnable jobs**: `ListRunnableIDs` must return the jobs `ClaimJob` can claim now: `pending` jobs that are due
+  (`run_at IS NULL OR run_at <= now`) **and** `running` jobs with `locked_at <= reclaimRunningBefore`.
+  Workers only try to claim listed jobs, so a stuck job that is not listed is never reclaimed.
 - **Atomic claim**: `ClaimJob` must ensure only one worker can claim a given job.
 - **TTL reclaim**: `ClaimJob` must allow reclaiming stuck `running` jobs where `locked_at <= reclaimRunningBefore`.
   When it reclaims a job it must **increment attempts**: the previous attempt never finished (crash, OOM, kill)
@@ -111,7 +126,6 @@ The `runner.Storage` interface is the portability boundary. Implementations **mu
 - **Errors**: returned errors may be wrapped; runner checks `ErrNotClaimed`/`ErrLockLost` with `errors.Is`.
 - **Idempotency**: when `EnqueueOptions.IdempotencyKey` is provided, `CreateJob` must enforce uniqueness.
 - **Semantics**: this is **at-least-once** delivery; handlers must be idempotent.
-- **Scheduling**: `ListRunnableIDs` must only return jobs that are runnable now (for example, `status='pending'` and `run_at IS NULL OR run_at <= now`).
 
 ### SQLite schema (reference)
 
@@ -154,8 +168,11 @@ func (s SQLiteStore) CreateJob(ctx context.Context, typ string, payload json.Raw
 	// INSERT ... RETURNING job columns (enforce idempotency key uniqueness in DB)
 }
 
-func (s SQLiteStore) ListRunnableIDs(ctx context.Context, limit int64) ([]int64, error) {
-	// SELECT id FROM jobs WHERE status='pending' AND (run_at IS NULL OR run_at<=now) ORDER BY id ASC LIMIT ?
+func (s SQLiteStore) ListRunnableIDs(ctx context.Context, limit int64, reclaimRunningBefore time.Time) ([]int64, error) {
+	// SELECT id FROM jobs
+	// WHERE (status='pending' AND (run_at IS NULL OR run_at<=now))
+	//    OR (status='running' AND locked_at<=reclaimRunningBefore)  -- stuck jobs to reclaim
+	// ORDER BY id ASC LIMIT ?
 }
 
 func (s SQLiteStore) ClaimJob(ctx context.Context, id int64, lockedBy string, reclaimRunningBefore time.Time) (runner.Job, error) {
@@ -211,7 +228,8 @@ CREATE UNIQUE INDEX jobs_idempotency_uidx
   WHERE idempotency_key IS NOT NULL;
 ```
 
-For atomic claim + TTL reclaim, implement `ClaimJob` with a single statement such as `UPDATE ... WHERE ... RETURNING ...` (or `SELECT ... FOR UPDATE SKIP LOCKED`), and return `runner.ErrNotClaimed` when nothing is claimed.
+`ListRunnableIDs` selects the same jobs `ClaimJob` accepts: due `pending` jobs and `running` jobs
+with `locked_at <= reclaimRunningBefore`. For atomic claim + TTL reclaim, implement `ClaimJob` with a single statement such as `UPDATE ... WHERE ... RETURNING ...` (or `SELECT ... FOR UPDATE SKIP LOCKED`), and return `runner.ErrNotClaimed` when nothing is claimed.
 
 ### Limitations / non-goals (v1)
 

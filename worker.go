@@ -95,7 +95,8 @@ func (w *Worker) runBatchCoordinated(softCtx, hardCtx context.Context, workerID 
 	default:
 	}
 
-	ids, err := w.Store.ListRunnableIDs(softCtx, limit)
+	reclaimBefore := time.Now().UTC().Add(-lockTTL)
+	ids, err := w.Store.ListRunnableIDs(softCtx, limit, reclaimBefore)
 	if err != nil {
 		return err
 	}

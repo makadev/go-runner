@@ -48,7 +48,7 @@ func (s *recordingStore) CreateJob(ctx context.Context, typ string, payload json
 	return s.createJob, nil
 }
 
-func (s *recordingStore) ListRunnableIDs(ctx context.Context, limit int64) ([]int64, error) {
+func (s *recordingStore) ListRunnableIDs(ctx context.Context, limit int64, reclaimRunningBefore time.Time) ([]int64, error) {
 	return nil, nil
 }
 
